@@ -5,7 +5,9 @@ services:
     container_name: tts-gateway
     restart: unless-stopped
     ports:
-      - "8146:8146"
+      # Ausdruecklich 0.0.0.0: ohne Adresse veroeffentlicht Docker auch auf [::],
+      # und tts-gateway-fw.sh sperrt nur IPv4 (wie ntfy).
+      - "0.0.0.0:8146:8146"
     environment:
       - XTTS_URL=http://192.0.2.10:5002
       - LISTEN_PORT=8146

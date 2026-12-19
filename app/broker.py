@@ -11,6 +11,13 @@ Backpressure: Queue voll -> sofort QueueFull (der Server macht daraus 503 + Retr
 Deadline: ein Chunk, der laenger als max_wait_for(priority) in der Queue steht, wird
 verworfen (DeadlineExceeded) statt endlos zu haengen. Cancellation: bricht der HTTP-Client
 ab, werden die noch wartenden Chunk-Jobs des Requests uebersprungen.
+
+Gezaehlt wird gegen queue_max nur, was noch wartet und nicht abgebrochen ist
+(`_wartend`), nicht qsize(): die Teile eines abgebrochenen Requests bleiben
+physisch im Heap liegen, bis der Worker sie zieht und verwirft. Gegen qsize()
+gezaehlt, belegte ein abgebrochener 12-Teile-Briefing diese Plaetze bis dahin,
+und eine kurze Anfrage bekaeme 503. Die PriorityQueue selbst ist deshalb
+unbegrenzt; ihre Laenge ist durch queue_max plus abgebrochene Reste begrenzt.
 """
 from __future__ import annotations
 
@@ -54,12 +61,15 @@ class ChunkJob:
     enqueued_at: float  # loop.time()
     deadline: float     # loop.time()-Zeitpunkt, ab dem verworfen wird
     future: asyncio.Future = field(repr=False)
+    gezaehlt: bool = True  # belegt einen Platz in _wartend
 
 
 class TtsBroker:
     def __init__(self, settings: Settings):
         self.s = settings
-        self._queue: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=settings.queue_max)
+        self._queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        self._max = settings.queue_max
+        self._wartend = 0
         self._seq = 0
         self._workers: list[asyncio.Task] = []
         self._session: aiohttp.ClientSession | None = None
@@ -106,6 +116,14 @@ class TtsBroker:
         deadline = now + self.s.max_wait_for(priority)
         plabel = priority_label(priority)
 
+        # Alles oder nichts: erst pruefen, ob der ganze Request passt. Abgebrochene
+        # Teile einer Teil-Einreihung blieben sonst in der Queue liegen, bis der
+        # Worker sie zieht, und belegten Plaetze, die kurze Anfragen brauchen.
+        # Zwischen Pruefung und put_nowait liegt kein await, also kein Wettlauf.
+        if self._max > 0 and self._wartend + len(chunks) > self._max:
+            metrics.REQUESTS.labels(plabel, "rejected_full").inc()
+            raise QueueFull()
+
         jobs: list[ChunkJob] = []
         for idx, chunk in enumerate(chunks):
             self._seq += 1
@@ -121,18 +139,10 @@ class TtsBroker:
                 deadline=deadline,
                 future=loop.create_future(),
             )
-            try:
-                self._queue.put_nowait((job.priority, job.seq, job))
-            except asyncio.QueueFull:
-                # Teil-enqueue zuruecknehmen: schon eingereihte Chunks dieses Requests
-                # abbrechen, damit sie kein Render-Budget verbrauchen.
-                for j in jobs:
-                    if not j.future.done():
-                        j.future.cancel()
-                metrics.REQUESTS.labels(plabel, "rejected_full").inc()
-                raise QueueFull()
+            self._queue.put_nowait((job.priority, job.seq, job))
             jobs.append(job)
-        metrics.QUEUE_DEPTH.set(self._queue.qsize())
+        self._wartend += len(jobs)
+        metrics.QUEUE_DEPTH.set(self._wartend)
 
         try:
             parts = await asyncio.gather(*(j.future for j in jobs))
@@ -140,6 +150,9 @@ class TtsBroker:
             for j in jobs:
                 if not j.future.done():
                     j.future.cancel()
+                # Noch nicht gezogene Teile geben ihren Platz sofort frei.
+                self._freigeben(j)
+            metrics.QUEUE_DEPTH.set(self._wartend)
             if isinstance(exc, asyncio.CancelledError):
                 metrics.REQUESTS.labels(plabel, "cancelled").inc()
             elif isinstance(exc, DeadlineExceeded):
@@ -160,7 +173,8 @@ class TtsBroker:
         loop = asyncio.get_running_loop()
         while True:
             _prio, _seq, job = await self._queue.get()
-            metrics.QUEUE_DEPTH.set(self._queue.qsize())
+            self._freigeben(job)
+            metrics.QUEUE_DEPTH.set(self._wartend)
             plabel = priority_label(job.priority)
             try:
                 # Client hat schon aufgegeben (Cancel/QueueFull-Rollback) -> ueberspringen.
@@ -192,6 +206,12 @@ class TtsBroker:
                     metrics.INFLIGHT.dec()
             finally:
                 self._queue.task_done()
+
+    def _freigeben(self, job: ChunkJob) -> None:
+        """Gibt den Platz eines Jobs in _wartend frei, hoechstens einmal."""
+        if job.gezaehlt:
+            job.gezaehlt = False
+            self._wartend -= 1
 
     async def _render(self, job: ChunkJob) -> bytes:
         assert self._session is not None
@@ -249,4 +269,5 @@ class TtsBroker:
 
     @property
     def queue_depth(self) -> int:
-        return self._queue.qsize()
+        """Wartende, nicht abgebrochene Teile (gleiche Zahl wie die Kapazitaetspruefung)."""
+        return self._wartend

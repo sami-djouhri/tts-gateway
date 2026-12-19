@@ -105,6 +105,40 @@ def test_queue_full_rejects():
     asyncio.run(_with_broker(settings(queue_max=2), scenario))
 
 
+def test_abgelehnter_batch_belegt_keine_plaetze():
+    """Ein zu grosser Batch wird ganz abgelehnt und laesst nichts in der Queue,
+    eine kurze Anfrage danach passt noch hinein."""
+    async def scenario(broker: TtsBroker):
+        gate = asyncio.Event()
+
+        async def blocking_render(job):
+            await gate.wait()
+            return make_wav()
+
+        broker._render = blocking_render
+        # Worker festhalten: ein Chunk in Arbeit, Queue danach leer.
+        t_erst = asyncio.create_task(broker.synthesize(text="xx.", priority=PRIORITY_BATCH))
+        for _ in range(6):
+            await asyncio.sleep(0)
+        assert broker._queue.qsize() == 0
+        # queue_max=3: 4 Chunks passen nicht -> ganz abgelehnt, nichts eingereiht.
+        with pytest.raises(QueueFull):
+            await broker.synthesize(text="aa. bb. cc. dd.", priority=PRIORITY_BATCH)
+        assert broker._queue.qsize() == 0
+        # Eine kurze Anfrage mit 3 Chunks passt danach komplett.
+        t_kurz = asyncio.create_task(
+            broker.synthesize(text="ee. ff. gg.", priority=PRIORITY_INTERACTIVE)
+        )
+        for _ in range(4):
+            await asyncio.sleep(0)
+        assert not t_kurz.done()
+        assert broker._queue.qsize() == 3
+        gate.set()
+        await asyncio.gather(t_erst, t_kurz)
+
+    asyncio.run(_with_broker(settings(queue_max=3), scenario))
+
+
 # --------------------------------------------------------------- Deadline
 def test_deadline_exceeded():
     async def scenario(broker: TtsBroker):
@@ -174,3 +208,48 @@ def test_backend_error_propagates():
             await broker.synthesize(text="hallo.", priority=PRIORITY_NORMAL)
 
     asyncio.run(_with_broker(settings(), scenario))
+
+
+def test_abgebrochener_request_gibt_plaetze_sofort_frei():
+    """Bricht der Client ab, belegen seine noch wartenden Teile keinen Platz mehr,
+    auch solange sie physisch im Heap liegen und der Worker haengt."""
+    async def scenario(broker: TtsBroker):
+        gate = asyncio.Event()
+
+        async def blocking_render(job):
+            await gate.wait()
+            return make_wav()
+
+        broker._render = blocking_render
+        # Worker festhalten, dann einen 3-Teile-Batch einreihen: queue_max=3 voll.
+        t_erst = asyncio.create_task(broker.synthesize(text="xx.", priority=PRIORITY_BATCH))
+        for _ in range(6):
+            await asyncio.sleep(0)
+        t_lang = asyncio.create_task(
+            broker.synthesize(text="aa. bb. cc.", priority=PRIORITY_BATCH)
+        )
+        for _ in range(4):
+            await asyncio.sleep(0)
+        assert broker.queue_depth == 3
+        with pytest.raises(QueueFull):
+            await broker.synthesize(text="zz.", priority=PRIORITY_INTERACTIVE)
+        # Client bricht ab: Plaetze frei, obwohl die Teile noch im Heap liegen.
+        t_lang.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_lang
+        assert broker.queue_depth == 0
+        assert broker._queue.qsize() == 3
+        t_kurz = asyncio.create_task(
+            broker.synthesize(text="ee. ff. gg.", priority=PRIORITY_INTERACTIVE)
+        )
+        for _ in range(4):
+            await asyncio.sleep(0)
+        assert not t_kurz.done()
+        assert broker.queue_depth == 3
+        gate.set()
+        await asyncio.gather(t_erst, t_kurz)
+        # Abgebrochene Reste wurden gezogen und verworfen, ohne doppelt freizugeben.
+        assert broker.queue_depth == 0
+        assert broker._queue.qsize() == 0
+
+    asyncio.run(_with_broker(settings(queue_max=3), scenario))

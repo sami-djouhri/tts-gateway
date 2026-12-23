@@ -32,10 +32,11 @@ services:
     mem_limit: 256m
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8146/health',timeout=3).status==200 else 1)"]
-      interval: 30s
+      interval: 2m
       timeout: 5s
       retries: 3
       start_period: 10s
+      start_interval: 5s
     networks:
       - tts-gateway-net
       - wyoming-piper_default

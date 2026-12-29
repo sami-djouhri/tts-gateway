@@ -7,6 +7,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+COPY homelab-ca-root.crt /usr/local/share/ca-certificates/homelab-ca-root.crt
+RUN update-ca-certificates
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 

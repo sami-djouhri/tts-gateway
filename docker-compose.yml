@@ -9,7 +9,7 @@ services:
       # und tts-gateway-fw.sh sperrt nur IPv4 (wie ntfy).
       - "0.0.0.0:8146:8146"
     environment:
-      - XTTS_URL=http://192.0.2.10:5002
+      - XTTS_URL=https://192.0.2.10:5442
       - LISTEN_PORT=8146
       - QUEUE_MAX=64
       - WORKER_CONCURRENCY=1

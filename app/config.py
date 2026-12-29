@@ -64,7 +64,7 @@ class Settings:
     listen_port: int = field(default_factory=lambda: _env_int("LISTEN_PORT", 8146))
     # XTTS-Backend (Basis-URL ohne Pfad). /api/tts, /api/voices etc. werden angehaengt.
     backend_url: str = field(
-        default_factory=lambda: _env("XTTS_URL", "http://192.0.2.10:5002").rstrip("/")
+        default_factory=lambda: _env("XTTS_URL", "https://192.0.2.10:5442").rstrip("/")
     )
 
     # --- Piper-Backend (schnell, parallelfaehig) ---
